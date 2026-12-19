@@ -510,14 +510,302 @@ static S32 GuideActive( lua_State* pState )
 	return 1;
 }
 
+#if defined ( PLATFORM_PC )
+
+// [Blur2PC] Default profile name. Retail always used "Player". We read the name from a text file called "Driver"
+// next to the exe (or, if the game folder is read-only, in %APPDATA%\Bizarre Creations\Blur). If neither exists
+// we ask the user once with a small dialog and save the answer there. Cancelling gives "Player" for this run.
+// Win32 only, so it behaves the same under Wine/Proton. No network access, so it works offline and on LAN.
+
+// SetDemonwareAuthenticatedPlayerData() asserts strlen( name ) < SYSTEM_PROFILE_NAME_LENGTH - 1.
+static const int kDefaultNameMaxChars = SYSTEM_PROFILE_NAME_LENGTH - 2;
+
+// Profile names are narrow chars, so keep printable ASCII only (anything else is dropped, which also skips a
+// UTF-8 byte order mark), trim leading and trailing spaces, stop at the first line break and truncate.
+// pOut must hold kDefaultNameMaxChars + 1 chars. Returns false if nothing usable is left.
+static bool CleanDefaultName( const char* pRaw, char* pOut )
+{
+	int len = 0;
+	for ( ; *pRaw && *pRaw != '\r' && *pRaw != '\n' && len < kDefaultNameMaxChars; ++pRaw )
+	{
+		const unsigned char c = (unsigned char)*pRaw;
+		if ( c < 0x20 || c > 0x7E )
+			continue;
+		if ( len == 0 && c == ' ' )
+			continue;
+		pOut[len++] = (char)c;
+	}
+
+	while ( len > 0 && pOut[len - 1] == ' ' )
+		--len;
+
+	pOut[len] = 0;
+	return len > 0;
+}
+
+// Locations of the Driver file, in lookup order: beside the exe, then the save-data folder.
+static bool GetDriverPath( int location, wchar_t ( &path )[MAX_PATH] )
+{
+	if ( location == 0 )
+	{
+		const DWORD length = GetModuleFileNameW( NULL, path, MAX_PATH );
+		if ( !length || length >= MAX_PATH )
+			return false;
+
+		wchar_t* pSlash = wcsrchr( path, L'\\' );
+		if ( !pSlash )
+			return false;
+
+		*pSlash = 0;
+		return wcscat_s( path, L"\\Driver" ) == 0;
+	}
+
+	const DWORD length = GetEnvironmentVariableW( L"APPDATA", path, MAX_PATH );
+	if ( !length || length >= MAX_PATH )
+		return false;
+
+	return wcscat_s( path, L"\\Bizarre Creations\\Blur\\Driver" ) == 0;
+}
+
+static bool ReadDriverName( char* pOut )
+{
+	for ( int location = 0; location < 2; ++location )
+	{
+		wchar_t path[MAX_PATH];
+		if ( !GetDriverPath( location, path ) )
+			continue;
+
+		HANDLE hFile = CreateFileW( path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL );
+		if ( hFile == INVALID_HANDLE_VALUE )
+			continue;
+
+		char raw[128];
+		DWORD bytesRead = 0;
+		const BOOL ok = ReadFile( hFile, raw, sizeof( raw ) - 1, &bytesRead, NULL );
+		CloseHandle( hFile );
+
+		if ( !ok )
+			continue;
+
+		raw[bytesRead] = 0;
+		if ( CleanDefaultName( raw, pOut ) )
+			return true;
+	}
+
+	return false;
+}
+
+static bool WriteDriverName( const char* pName )
+{
+	for ( int location = 0; location < 2; ++location )
+	{
+		wchar_t path[MAX_PATH];
+		if ( !GetDriverPath( location, path ) )
+			continue;
+
+		HANDLE hFile = CreateFileW( path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL );
+		if ( hFile == INVALID_HANDLE_VALUE )
+			continue;
+
+		char text[kDefaultNameMaxChars + 3];
+		const int textLen = sprintf_s( text, "%s\r\n", pName );
+		DWORD written = 0;
+		const BOOL ok = textLen > 0 && WriteFile( hFile, text, (DWORD)textLen, &written, NULL ) && written == (DWORD)textLen;
+		CloseHandle( hFile );
+
+		if ( ok )
+			return true;
+	}
+
+	return false;
+}
+
+// ---- name prompt: a small modal window built in code (no resource file needed) ----
+
+enum { NAME_PROMPT_EDIT = 101 };
+
+struct NamePrompt
+{
+	char	name[kDefaultNameMaxChars + 1];
+	bool	accepted;
+	bool	finished;
+	HWND	hEdit;
+};
+
+static LRESULT CALLBACK NamePromptProc( HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam )
+{
+	NamePrompt* pPrompt = (NamePrompt*)GetWindowLongPtrW( hWnd, GWLP_USERDATA );
+
+	switch ( msg )
+	{
+	case WM_NCCREATE:
+		SetWindowLongPtrW( hWnd, GWLP_USERDATA, (LONG_PTR)( (CREATESTRUCTW*)lParam )->lpCreateParams );
+		break;
+
+	case WM_CREATE:
+	{
+		const HFONT hFont = (HFONT)GetStockObject( DEFAULT_GUI_FONT );
+		const HINSTANCE hInst = GetModuleHandleW( NULL );
+		HWND hLabel = CreateWindowExW( 0, L"STATIC", L"Enter the player name to use in Blur (up to 15 letters, numbers or symbols, no accents):",
+			WS_CHILD | WS_VISIBLE, 12, 12, 356, 32, hWnd, NULL, hInst, NULL );
+		HWND hEdit = CreateWindowExW( WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+			12, 50, 356, 24, hWnd, (HMENU)(INT_PTR)NAME_PROMPT_EDIT, hInst, NULL );
+		HWND hOk = CreateWindowExW( 0, L"BUTTON", L"OK", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+			208, 86, 78, 26, hWnd, (HMENU)(INT_PTR)IDOK, hInst, NULL );
+		HWND hCancel = CreateWindowExW( 0, L"BUTTON", L"Cancel", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+			290, 86, 78, 26, hWnd, (HMENU)(INT_PTR)IDCANCEL, hInst, NULL );
+
+		SendMessageW( hLabel, WM_SETFONT, (WPARAM)hFont, TRUE );
+		SendMessageW( hEdit, WM_SETFONT, (WPARAM)hFont, TRUE );
+		SendMessageW( hOk, WM_SETFONT, (WPARAM)hFont, TRUE );
+		SendMessageW( hCancel, WM_SETFONT, (WPARAM)hFont, TRUE );
+		SendMessageW( hEdit, EM_SETLIMITTEXT, kDefaultNameMaxChars, 0 );
+
+		if ( pPrompt )
+			pPrompt->hEdit = hEdit;
+		return 0;
+	}
+
+	case WM_COMMAND:
+		if ( LOWORD( wParam ) == IDOK && pPrompt )
+		{
+			char typed[64] = "";
+			GetWindowTextA( pPrompt->hEdit, typed, sizeof( typed ) );
+			if ( CleanDefaultName( typed, pPrompt->name ) )
+			{
+				pPrompt->accepted = true;
+				DestroyWindow( hWnd );
+			}
+			else
+			{
+				MessageBoxW( hWnd, L"Please type a name using letters, numbers or symbols (no accents).", L"Blur", MB_OK | MB_ICONINFORMATION );
+				SetFocus( pPrompt->hEdit );
+			}
+			return 0;
+		}
+		if ( LOWORD( wParam ) == IDCANCEL )
+		{
+			DestroyWindow( hWnd );
+			return 0;
+		}
+		break;
+
+	case WM_CLOSE:
+		DestroyWindow( hWnd );
+		return 0;
+
+	case WM_DESTROY:
+		if ( pPrompt )
+			pPrompt->finished = true;
+		return 0;
+	}
+
+	return DefWindowProcW( hWnd, msg, wParam, lParam );
+}
+
+// Returns true and fills pOut if the user entered a name.
+static bool PromptForName( char* pOut )
+{
+	const wchar_t* kClass = L"BlurNamePrompt";
+
+	WNDCLASSEXW wc = {};
+	wc.cbSize = sizeof( wc );
+	wc.lpfnWndProc = NamePromptProc;
+	wc.hInstance = GetModuleHandleW( NULL );
+	wc.hCursor = LoadCursorW( NULL, (LPCWSTR)IDC_ARROW );
+	wc.hbrBackground = (HBRUSH)( COLOR_BTNFACE + 1 );
+	wc.lpszClassName = kClass;
+	if ( !RegisterClassExW( &wc ) )
+		return false;
+
+	NamePrompt prompt = {};
+
+	// client area 380 x 124
+	RECT rc = { 0, 0, 380, 124 };
+	const DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+	const DWORD exStyle = WS_EX_TOPMOST | WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT;
+	AdjustWindowRectEx( &rc, style, FALSE, exStyle );
+	const int width = rc.right - rc.left;
+	const int height = rc.bottom - rc.top;
+	const int x = ( GetSystemMetrics( SM_CXSCREEN ) - width ) / 2;
+	const int y = ( GetSystemMetrics( SM_CYSCREEN ) - height ) / 2;
+
+	HWND hWnd = CreateWindowExW( exStyle, kClass, L"Blur - Player name", style, x, y, width, height,
+		NULL, NULL, wc.hInstance, &prompt );
+	if ( !hWnd )
+	{
+		UnregisterClassW( kClass, wc.hInstance );
+		return false;
+	}
+
+	ShowWindow( hWnd, SW_SHOW );
+	SetForegroundWindow( hWnd );
+	SetFocus( prompt.hEdit );
+
+	MSG msg;
+	while ( !prompt.finished )
+	{
+		const BOOL got = GetMessageW( &msg, NULL, 0, 0 );
+		if ( got == 0 )
+		{
+			PostQuitMessage( (int)msg.wParam );	// the game is quitting; pass it on
+			DestroyWindow( hWnd );
+			break;
+		}
+		if ( got < 0 )
+			break;
+
+		if ( msg.message == WM_KEYDOWN && ( msg.wParam == VK_RETURN || msg.wParam == VK_ESCAPE ) && ( msg.hwnd == hWnd || IsChild( hWnd, msg.hwnd ) ) )
+		{
+			SendMessageW( hWnd, WM_COMMAND, msg.wParam == VK_RETURN ? IDOK : IDCANCEL, 0 );
+			continue;
+		}
+
+		if ( !IsDialogMessageW( hWnd, &msg ) )
+		{
+			TranslateMessage( &msg );
+			DispatchMessageW( &msg );
+		}
+	}
+
+	UnregisterClassW( kClass, wc.hInstance );
+
+	if ( !prompt.accepted )
+		return false;
+
+	strcpy_s( pOut, kDefaultNameMaxChars + 1, prompt.name );
+	return true;
+}
+
+#endif	// PLATFORM_PC
+
 // pc only - need to inform profile manager what we wish our profile to be named.
 // this just defaults the name until either a save game is loaded or we get the username/password
 // from the user so we can authenticate against demonware
 static S32 SetDefaultUserName(lua_State* pState)
 {
 #if defined ( PLATFORM_PC )
+	// [Blur2PC] Name from the Driver file; asked for once if there is none. Called on every disconnect, so
+	// remember the result and never prompt twice in one run (a cancelled prompt stays "Player" until next launch).
+	static char s_name[kDefaultNameMaxChars + 1];
+	static bool s_haveName = false;
+	static bool s_prompted = false;
+
+	if ( !s_haveName )
+		s_haveName = ReadDriverName( s_name );
+
+	if ( !s_haveName && !s_prompted )
+	{
+		s_prompted = true;
+		if ( PromptForName( s_name ) )
+		{
+			s_haveName = true;
+			WriteDriverName( s_name );	// if this fails the name still applies for this run
+		}
+	}
+
 	// all demonware usernames are in chars..
-	SysProfile::C_Manager::Instance().SetDemonwareAuthenticatedPlayerData("Player");
+	SysProfile::C_Manager::Instance().SetDemonwareAuthenticatedPlayerData( s_haveName ? s_name : "Player" );
 #endif
 	return 0;
 }
